@@ -1144,6 +1144,22 @@ class QuoteService:
             self._broadcast_quote_updated()
             return
 
+        # 非交易日绝不写当日日K：手动刷新/服务启动补拉也可能走到这里，
+        # 用上一交易日快照会造出一整天的假 K（如 2026-11-21 周六）。
+        # 展示缓存已在上面更新，这里只跳过落盘和 enriched。
+        if cn_today().weekday() >= 5:
+            logger.info("非交易日 %s, 跳过实时日K落盘", cn_today())
+            self._broadcast_quote_updated()
+            return
+        try:
+            from app.services import trading_day
+            if trading_day.is_trading_day() is False:
+                logger.info("交易日探针判定休市 %s, 跳过实时日K落盘", cn_today())
+                self._broadcast_quote_updated()
+                return
+        except Exception as e:  # noqa: BLE001
+            logger.debug("trading_day probe failed, 按交易日处理: %s", e)
+
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
 
@@ -1259,16 +1275,22 @@ class QuoteService:
         # 反复触发历史完整性修复。
         from app.indicators.pipeline import filter_halt_days
         result = filter_halt_days(result)
-        # 修复: API 在非交易时段可能返回 open/high/low=0 或 null,
-        # 导致蜡烛从 0 开始。用 close 填充这些异常值。
-        for col in ("open", "high", "low"):
-            if col in result.columns:
-                result = result.with_columns(
-                    pl.when((pl.col(col) == 0) | pl.col(col).is_null())
-                    .then(pl.col("close"))
-                    .otherwise(pl.col(col))
-                    .alias(col)
-                )
+        # 实时源在盘前/停牌/数据源异常时会给出 0 或 null。日K不能用 close
+        # 伪造 open/high/low：这会把整根蜡烛压成 O=L=C，振幅、收盘位置、
+        # 跳空、日内收益全部失真。直接丢弃非法行，让下一轮或盘后日K写真实值。
+        if all(c in result.columns for c in ("open", "high", "low", "close")):
+            valid = (
+                pl.col("open").is_not_null() & (pl.col("open") > 0)
+                & pl.col("high").is_not_null() & (pl.col("high") > 0)
+                & pl.col("low").is_not_null() & (pl.col("low") > 0)
+                & pl.col("close").is_not_null() & (pl.col("close") > 0)
+                & (pl.col("low") <= pl.col("high"))
+                & (pl.col("low") <= pl.col("open"))
+                & (pl.col("low") <= pl.col("close"))
+                & (pl.col("high") >= pl.col("open"))
+                & (pl.col("high") >= pl.col("close"))
+            )
+            result = result.filter(valid)
         return result
 
     @staticmethod
