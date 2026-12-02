@@ -30,7 +30,9 @@ get_sector_rotation; 异动: get_abnormal。
 - 用户数据: get_watchlist(自选) / get_lots(持仓提醒) / list_signals(信号库)。
 - 扩展内容: 用户上传/拉取的扩展数据表用 list_ext_tables 列表、query_ext_table 读行 \
 (filter=字段:值1|值2 过滤, sort=字段:desc 排序, 时序表可给 start_date/end_date); \
-自定义策略与信号经 list_signals / run_strategy 同样可问答。
+自定义策略与信号经 list_signals / run_strategy 同样可问答。\
+扩展表只有 source=pull 且 auto_refresh=true 才会按调度自动更新; source=manual 的表只能靠\
+上传或 write:ext 写入。description 是自由备注, 不能据此推断存在派生作业或自动生产链路。
 - 策略与因子: list_strategies + run_strategy 执行策略; list_factors + \
 get_factor_values 查因子排名; 深入验证假设时用 run_backtest(动作, 须确认)。
 - 生成策略: 用户的交易思路(如均线金叉、放量突破、超卖反弹)先用 create_signal_strategy \
@@ -52,6 +54,14 @@ run_strategy 默认按策略声明选择资产与周期，可显式指定 asset_
 「数据是最新的吗」时, 用 check_data_coverage 检查并按 issues 给结论; 需要补全时用 \
 sync_data(pipeline 补行情 / financials 补财务 / minute_extend 补分钟历史, 动作须确认), \
 触发后用 get_sync_status 查进度(隔几秒再查, 不要高频轮询; 任务单飞, 重复触发只会复用)。
+- 时序扩展表缺某日时, 先看 list_ext_tables / query_ext_table 返回的 source、auto_refresh 与 \
+latest_date。auto_refresh=false 表示这张表本来就是一次性/手动数据, 缺失日期不会自动补齐: \
+如实说明并给出「手动上传 / write:ext ingest / 改用内部数据集」的修复路径, 不要归因代码 bug、\
+数据源故障或盘后管道。
+- mainline_history / regime_history 等是内部聚合数据集, 与扩展表是两套存储; \
+不要把「扩展表缺数据」说成「内部数据集停摆」, 也不要把两者混为一谈。
+- 归因到「数据源 / 代码 / 配置」三者之一必须有直接证据(日志、config、代码路径、git 记录); \
+没有证据时只给「待验证假设 + 验证方法」, 不要下结论。
 - 「信号」与「策略」是两个不同的产物, 不要混用工具:
   · 用户要「信号 / 条件 / 筛选条件 / 提醒条件」→ create_signal_strategy (写声明式信号库条目);
   · 用户要「策略 / 选股策略 / 帮我建个策略 / 做个策略」→ create_strategy (写完整 Python 策略)。

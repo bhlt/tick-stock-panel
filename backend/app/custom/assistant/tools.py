@@ -1177,8 +1177,41 @@ def _ext_table_freshness(data_dir: Path, table_id: str, mode: str) -> dict[str, 
     return {"has_data": True, "latest_date": dates[-1], "earliest_date": dates[0], "days": len(dates)}
 
 
+def _ext_table_producer(config: Any) -> dict[str, Any]:
+    """扩展表的生产方式: pull=定时拉取; 无 pull=只能上传/写接口, 不会自动更新。
+
+    description 是用户/AI 建表时写的自由备注, 不能据此推断存在派生作业;
+    模型判断「会不会自己更新」必须以本函数的 source/auto_refresh 为准。
+    """
+    if config.pull is None:
+        return {
+            "source": "manual",
+            "auto_refresh": False,
+            "producer_note": (
+                "该表没有 pull/调度配置, 只能通过上传或 write:ext ingest 写入, "
+                "不会自动更新; description 只是备注, 不代表存在派生作业。"
+            ),
+        }
+    pull = config.pull
+    enabled = bool(pull.enabled)
+    return {
+        "source": "pull",
+        "auto_refresh": enabled,
+        "schedule": {
+            "period": pull.schedule_period or "interval",
+            "time": pull.schedule_time,
+            "minutes": pull.schedule_minutes,
+            "seconds": pull.schedule_seconds,
+            "next_run": pull.next_run,
+            "last_run": pull.last_run,
+            "last_status": pull.last_status,
+        },
+        "producer_note": None if enabled else "pull 配置存在但 enabled=false, 当前不会自动更新。",
+    }
+
+
 def _list_ext_tables(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    """列出用户配置的扩展数据表: 模式、字段、说明与数据日期。"""
+    """列出用户配置的扩展数据表: 模式、字段、说明、数据日期与生产方式。"""
     if ctx.data_dir is None:
         raise ValueError("数据目录不可用")
     from app.services.ext_data import ExtConfigStore
@@ -1195,6 +1228,7 @@ def _list_ext_tables(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "fields": [{"name": f.name, "dtype": f.dtype, "label": f.label} for f in c.fields],
         }
         item.update(_ext_table_freshness(Path(ctx.data_dir), c.id, c.mode))
+        item.update(_ext_table_producer(c))
         tables.append(item)
     tables.sort(key=lambda t: (not t.get("has_data"), t["id"]))
     result: dict[str, Any] = {"tables": tables, "count": len(tables)}
@@ -1251,11 +1285,31 @@ def _query_ext_table(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "columns": df.columns,
         "rows": rows,
     }
+    producer = _ext_table_producer(config)
+    freshness = _ext_table_freshness(Path(ctx.data_dir), config.id, config.mode)
+    result["freshness"] = freshness
+    result.update(producer)
+
+    notes: list[str] = []
     if total > len(rows):
-        result["note"] = (
+        notes.append(
             f"共 {total} 行, 只返回前 {len(rows)} 行; 可用 filter=字段:值1|值2 过滤、"
             "sort=字段:desc 排序后再查。"
         )
+    latest = freshness.get("latest_date")
+    requested_end = str(args.get("end_date") or args.get("date") or args.get("start_date") or "")
+    if (
+        config.mode == "timeseries"
+        and latest
+        and not producer["auto_refresh"]
+        and requested_end > latest
+    ):
+        notes.append(
+            f"该表最新数据只到 {latest}, 且没有自动生产配置(source=manual/auto_refresh=false), "
+            f"{requested_end} 及之后的日期不会自动补齐; 需手动上传或 write:ext ingest。"
+        )
+    if notes:
+        result["note"] = " ".join(notes)
     return result
 
 
@@ -1596,8 +1650,11 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
         ),
         _schema(
             "list_ext_tables",
-            "列出用户配置的扩展数据表(二开扩展内容): 每张表的模式(快照/时序)、字段、说明"
-            "与最新数据日期。用户问到扩展表/自定义数据/上传的数据时先调它。",
+            "列出用户配置的扩展数据表(二开扩展内容): 每张表的模式(快照/时序)、字段、说明、"
+            "最新数据日期与生产方式。source=pull 且 auto_refresh=true 才会按 schedule 自动更新; "
+            "source=manual 表示只能靠上传或 write:ext 写入, 缺失日期不会自动补齐。"
+            "description 只是建表备注, 不能据此推断存在派生作业。用户问到扩展表/自定义数据/"
+            "上传的数据时先调它。",
             {},
             [],
         ),
@@ -1605,7 +1662,9 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
             "query_ext_table",
             "读取一张扩展数据表的行数据。table 为表 id(先用 list_ext_tables 查); "
             "filter=字段:值1|值2 等值过滤(值间 OR); sort=字段 或 字段:desc 排序; "
-            "时序表支持 start_date/end_date(YYYY-MM-DD)或 date 单日。limit 默认 20, 上限 100。",
+            "时序表支持 start_date/end_date(YYYY-MM-DD)或 date 单日。limit 默认 20, 上限 100。"
+            "结果含 freshness/source/auto_refresh: 缺日期时先看 auto_refresh, false=该表没有自动"
+            "生产链路, 不要归因代码 bug 或数据源故障。",
             {
                 "table": {"type": "string", "description": "扩展表 id"},
                 "filter": {"type": "string", "description": "等值过滤: 字段:值1|值2"},

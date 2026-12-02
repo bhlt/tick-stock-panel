@@ -12,7 +12,13 @@ from datetime import date
 from pathlib import Path
 
 from app.custom.assistant import tools as assistant_tools
-from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, rows_to_parquet
+from app.services.ext_data import (
+    ExtConfig,
+    ExtConfigStore,
+    ExtField,
+    PullConfig,
+    rows_to_parquet,
+)
 
 
 def _make_timeseries_table(data_dir: Path, days: list[str]) -> None:
@@ -58,6 +64,35 @@ def _make_snapshot_table(data_dir: Path) -> None:
     )
 
 
+def _make_pull_table(data_dir: Path) -> None:
+    cfg = ExtConfig(
+        id="auto_pool",
+        label="自动池",
+        mode="timeseries",
+        fields=[
+            ExtField("symbol", "string", "代码"),
+            ExtField("score", "float", "评分"),
+        ],
+        description="定时拉取示例",
+        pull=PullConfig(
+            url="https://example.test/rows",
+            enabled=True,
+            schedule_period="daily",
+            schedule_time="20:00",
+            last_run="2026-09-25T12:00:00+00:00",
+            last_status="success",
+            next_run="2026-09-26T12:00:00+00:00",
+        ),
+    )
+    ExtConfigStore(data_dir).upsert(cfg)
+    rows_to_parquet(
+        [{"symbol": "600519.SH", "score": 90.0}],
+        cfg,
+        data_dir,
+        snapshot_date=date(2026, 9, 25),
+    )
+
+
 def test_list_ext_tables_roundtrip(tmp_path: Path) -> None:
     _make_timeseries_table(tmp_path, ["2026-09-24", "2026-09-25"])
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
@@ -77,6 +112,54 @@ def test_list_ext_tables_empty_gives_note(tmp_path: Path) -> None:
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
     result = assistant_tools._list_ext_tables({}, ctx)
     assert result["tables"] == [] and "还没有配置" in result["note"]
+
+
+def test_list_ext_tables_reports_producer_and_refresh(tmp_path: Path) -> None:
+    _make_timeseries_table(tmp_path, ["2026-09-25"])
+    _make_pull_table(tmp_path)
+    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
+
+    result = assistant_tools._list_ext_tables({}, ctx)
+    by_id = {table["id"]: table for table in result["tables"]}
+
+    manual = by_id["demo_pool"]
+    assert manual["source"] == "manual"
+    assert manual["auto_refresh"] is False
+    assert "不会自动更新" in manual["producer_note"]
+
+    auto = by_id["auto_pool"]
+    assert auto["source"] == "pull"
+    assert auto["auto_refresh"] is True
+    assert auto["producer_note"] is None
+    assert auto["schedule"]["next_run"] == "2026-09-26T12:00:00+00:00"
+    assert auto["schedule"]["last_status"] == "success"
+
+
+async def test_query_ext_table_manual_gap_notes_latest_date(tmp_path: Path) -> None:
+    _make_timeseries_table(tmp_path, ["2026-09-25"])
+    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
+
+    payload = await assistant_tools.execute_assistant_tool(
+        "query_ext_table", {"table": "demo_pool", "date": "2026-12-01"}, ctx,
+    )
+    assert payload["ok"] is True
+    result = payload["result"]
+    assert result["source"] == "manual" and result["auto_refresh"] is False
+    assert result["freshness"]["latest_date"] == "2026-09-25"
+    assert result["total"] == 0
+    assert "不会自动补齐" in result["note"]
+
+
+async def test_query_ext_table_pull_table_has_no_gap_note(tmp_path: Path) -> None:
+    _make_pull_table(tmp_path)
+    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
+
+    payload = await assistant_tools.execute_assistant_tool(
+        "query_ext_table", {"table": "auto_pool", "date": "2026-12-01"}, ctx,
+    )
+    assert payload["ok"] is True
+    assert payload["result"]["auto_refresh"] is True
+    assert "不会自动补齐" not in payload["result"].get("note", "")
 
 
 async def test_query_ext_table_rows_filter_sort_range(tmp_path: Path) -> None:
