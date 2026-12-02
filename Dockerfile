@@ -84,6 +84,13 @@ COPY packages/tivelo-market-cn /packages/tivelo-market-cn
 COPY packages/tivelo-backtest /packages/tivelo-backtest
 # uv 原生支持同时挂多个 index(主源 + 备用源),会自动在两源中查找,
 # 比逐个重试更稳健 —— 任一源缺包时另一源补位。
+#
+# 注意: 国内镜像下不能先跑 `uv sync --frozen`。uv.lock 里记录的是
+# files.pythonhosted.org 的 wheel 绝对 URL, --frozen 会强制按锁文件 URL 下载,
+# 镜像源配置被完全忽略; 国内直连该域名极慢甚至超时(实测单包 openai 1.3MB
+# 耗时 573s、pydantic-core 783s 仍未完成), 构建看起来永久卡住。
+# 去掉 --frozen 后 uv 仍以锁文件已解析的版本为准(不会升级), 只把下载地址
+# 换成镜像源, 同一套依赖实测 35s 完成。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
       export UV_DEFAULT_INDEX="$PYPI_INDEX" UV_EXTRA_INDEX_URL="$PYPI_FALLBACK"; \
     fi; \
@@ -91,7 +98,11 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
     for extra in $BACKEND_EXTRAS; do \
       set -- "$@" --extra "$extra"; \
     done; \
-    uv sync --frozen "$@" || uv sync "$@"
+    if [ "$USE_CN_MIRROR" = "1" ]; then \
+      uv sync "$@"; \
+    else \
+      uv sync --frozen "$@" || uv sync "$@"; \
+    fi
 
 # Backend code
 # 注意:Docker 里 WORKDIR=/app, 而 config.py 的 _PROJECT_ROOT 是按开发布局
