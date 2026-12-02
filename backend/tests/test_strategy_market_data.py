@@ -193,3 +193,35 @@ def test_get_ext_timeseries_missing_or_bad_config(ext_repo):
     assert market_data.get_ext_timeseries("../secrets").is_empty()
     assert market_data.get_ext_timeseries("").is_empty()
     assert market_data.get_ext_timeseries(None).is_empty()
+
+
+# ── get_ext_snapshot: snapshot 扩展表当前快照 (无 date 分区) ──────────
+
+def _write_ext_snapshot(base, rows: dict) -> None:
+    d = base / "ext_data" / "ext_snap_test"
+    d.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows).write_parquet(d / "part.parquet")
+
+
+def test_get_ext_snapshot_returns_current_mapping(ext_repo):
+    _write_ext_snapshot(
+        ext_repo,
+        {"symbol": ["000001.SZ", "600000.SH"], "industry": ["银行", "银行"]},
+    )
+    df = market_data.get_ext_snapshot("ext_snap_test")
+    assert df.height == 2
+    assert set(df.columns) == {"symbol", "industry"}
+
+    picked = market_data.get_ext_snapshot("ext_snap_test", columns=["industry"])
+    assert set(picked.columns) == {"symbol", "industry"}
+
+
+def test_get_ext_snapshot_missing_or_illegal_returns_empty(ext_repo):
+    assert market_data.get_ext_snapshot("ext_snap_missing").is_empty()
+    assert market_data.get_ext_snapshot("../etc").is_empty()
+
+
+def test_whitelist_allows_snapshot_import():
+    AIStrategyGenerator._validate_safety(
+        "from app.strategy.market_data import get_ext_snapshot"
+    )

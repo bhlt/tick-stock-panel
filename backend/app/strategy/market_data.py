@@ -1,6 +1,7 @@
-"""策略可访问的指数/ETF 日K读取模块 — 白名单放行的只读数据入口。
+"""策略可访问的指数/ETF 日K与扩展维表读取模块 — 白名单放行的只读数据入口。
 
-供 Custom/AI 策略在 filter_history 内读取任意指数(及 ETF)的完整日K。
+供 Custom/AI 策略在 filter_history 内读取任意指数(及 ETF)的完整日K,
+以及 timeseries / snapshot 两类扩展表的只读内容。
 策略通过白名单 import 本模块, 调用纯读函数; 禁止写操作或任意文件访问。
 
 设计要点:
@@ -212,3 +213,33 @@ def get_ext_timeseries(config_id, start=None, end=None, columns=None):
     frame = pl.concat(parts, how="diagonal")
     sort_keys = ["symbol", "date"] + (["ts"] if "ts" in frame.columns else [])
     return frame.sort(sort_keys)
+
+
+def get_ext_snapshot(config_id: Any, columns: list[str] | None = None) -> pl.DataFrame:
+    """读取 snapshot 模式扩展表的当前快照 (data/ext_data/{id}/part.parquet)。
+
+    与 get_ext_timeseries 的区别: snapshot 表没有 date 分区, 只保留当前一版映射,
+    适合 "代码 → 行业/简称" 这类维表。表必须暴露 symbol 列。
+    非法 id、文件缺失或读取失败时返回空 DataFrame, 不抛异常。
+    """
+    if not isinstance(config_id, str) or not _EXT_CONFIG_ID_RE.match(config_id):
+        logger.warning("market_data: 非法扩展表 config_id %r", config_id)
+        return pl.DataFrame()
+    repo = _get_repo()
+    base = getattr(repo, "data_dir", None) or getattr(
+        getattr(repo, "store", None), "data_dir", None
+    )
+    if base is None:
+        logger.warning("market_data: 仓库对象未暴露 data_dir, 无法读取扩展表")
+        return pl.DataFrame()
+    path = Path(base) / "ext_data" / config_id / "part.parquet"
+    if not path.exists():
+        return pl.DataFrame()
+    want = [c for c in dict.fromkeys(columns or []) if c != "symbol"]
+    try:
+        if want:
+            return pl.read_parquet(path, columns=["symbol", *want])
+        return pl.read_parquet(path)
+    except Exception as exc:  # noqa: BLE001 — 只读快照, 失败降级为空
+        logger.warning("market_data: 扩展快照 %s 读取失败: %s", config_id, exc)
+        return pl.DataFrame()
