@@ -1,0 +1,91 @@
+# 通达信本地推送 —— 自定义 YAML 数据源实例（本仓库的生产配置副本）
+#
+# 用途: 上游 v0.5.2 起移除了内置 TdxQuant 插件 (见 docs/release-v0.5.2.md)，
+# 通达信数据改由这条通用自定义源承接。运行副本位于 `data/data_sources/tdx_local.yaml`，
+# 该目录不入版本库；本文件是它的备份，丢了照这份还原即可。
+#
+# 与已废弃的 tdxquant 内置插件的区别: 这条源不依赖 tdxaidata 原生 TCP SDK、不消耗积分，
+# 只做 HTTP 拉取；推送服务本身 (监听 18082, 暴露 /panel/* 端点) 不由本仓库提供。
+#
+# 还原步骤:
+#   mkdir -p data/data_sources
+#   cp docs/examples/custom-data-source/tdx_local.example.yaml data/data_sources/tdx_local.yaml
+#   然后在「设置 -> 数据源 -> 重新加载」，或 POST /api/settings/data-sources/reload
+#
+# 部署相关需自行核对的两项:
+#   1. 主机地址: 172.25.0.1 是 Docker 默认网桥的宿主地址; 换网络环境或改用
+#      host.docker.internal 时，四个 dataset 的 url 都要一起改。
+#   2. PANEL_TOKEN: 只存环境变量名, 真实 token 由 secrets.json / 环境注入, 不写进本文件。
+
+name: tdx_local
+display_name: 通达信本地推送
+auth:
+  type: header
+  token_env: PANEL_TOKEN
+  header: X-Api-Key
+datasets:
+  realtime:
+    url: http://172.25.0.1:18082/panel/realtime
+    method: GET
+    response_path: data
+    field_map:
+      symbol: symbol
+      last_price: last_price
+      prev_close: prev_close
+      open: open
+      high: high
+      low: low
+      volume: volume
+      amount: amount
+      timestamp: timestamp
+      name: name
+  depth5:
+    url: http://172.25.0.1:18082/panel/depth5
+    method: GET
+    batch: 200
+    rpm: 120
+    response_path: data
+    field_map:
+      symbol: symbol
+      asks: asks
+      bids: bids
+    symbols_param: symbols
+    start_param: start_time
+    end_param: end_time
+  minute:
+    url: http://172.25.0.1:18082/panel/minute
+    method: GET
+    batch: 200
+    rpm: 120
+    response_path: data.rows
+    field_map:
+      symbol: symbol
+      datetime: datetime
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+    symbols_param: symbols
+    start_param: start_time
+    end_param: end_time
+  daily:
+    url: http://172.25.0.1:18082/panel/daily
+    method: GET
+    batch: 200
+    rpm: 120
+    response_path: data.rows
+    field_map:
+      symbol: symbol
+      date: date
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+      timestamp: timestamp
+    symbols_param: symbols
+    start_param: start_time
+    end_param: end_time
