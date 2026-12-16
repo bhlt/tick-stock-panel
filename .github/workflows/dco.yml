@@ -3,6 +3,21 @@ name: DCO
 # 贡献来源声明检查: PR 的每个提交必须带 Signed-off-by 尾注
 # (见 CONTRIBUTING.md §14)。只检查 PR 事件, 不阻塞 main 上的直接提交
 # (维护者自己的提交在本地用 git commit -s 签署)。
+#
+# 唯一豁免 (CONTRIBUTING.md §14.1): 已属于上游仓库默认分支、且作者不是本仓库维护者
+# 的提交。上游: https://github.com/shy3130/tick-stock-panel
+#
+# 理由: 本仓库会定期同步上游。上游作者漏签的提交无法在不重写上游乐史的前提下补签,
+# 而重写会让本仓库与上游的 merge-base 永久损坏 —— 之后每次同步都要重新解同一批冲突。
+# 已知豁免实例:
+#   0fda44d218c7d98dbe84f5fad96e32ba06d226bf
+#   https://github.com/shy3130/tick-stock-panel/commit/0fda44d218c7d98dbe84f5fad96e32ba06d226bf
+#   feat(push): 模拟盘成交推送单列开关，关闭不影响策略与竞价告警 (作者 shy3130)
+#
+# 豁免范围刻意收得很窄, 只覆盖上游既有历史:
+#   1. 提交必须是 upstream 默认分支的祖先 (真的在上游), 且
+#   2. 作者邮箱不在本仓库维护者名单里 (本仓库维护者自己漏签不放行)。
+# 本仓库产生的任何提交 —— 包括同步上游时的 merge 提交和冲突解决提交 —— 仍必须签署。
 on:
   pull_request:
     branches: [main]
@@ -23,19 +38,46 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_REPO: shy3130/tick-stock-panel
+          UPSTREAM_BRANCH: main
+          # 本仓库维护者邮箱, 逗号分隔; 这些作者的提交一律不豁免
+          MAINTAINER_EMAILS: bhlt@users.noreply.github.com
         run: |
           set -euo pipefail
           missing=0
+          exempted=0
+
+          # 豁免判定要用 merge-base --is-ancestor, 浅克隆下会误判, 因此拉上游完整历史。
+          upstream_url="https://github.com/${UPSTREAM_REPO}.git"
+          git remote add upstream "$upstream_url" 2>/dev/null || git remote set-url upstream "$upstream_url"
+          git fetch --quiet --no-tags upstream \
+            "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+          upstream_ref="refs/remotes/upstream/${UPSTREAM_BRANCH}"
+
+          # 逗号分隔即可, 允许空格; 整条邮箱锚定匹配 (见下), 不做子串匹配
+          maintainer_re="($(printf '%s' "$MAINTAINER_EMAILS" | tr -d '[:space:]' | tr ',' '|' | sed 's/\./\\./g'))"
+
           # 逐提交检查尾注; merge commit 由 GitHub 生成, 跳过
           while read -r sha; do
             [ -z "$sha" ] && continue
             parents=$(git rev-list --parents -n 1 "$sha" | wc -w)
             if [ "$parents" -gt 2 ]; then continue; fi
-            if ! git log -1 --format='%B' "$sha" | grep -qiE '^Signed-off-by: .+ <.+@.+>'; then
-              echo "::error::提交 $sha 缺少 Signed-off-by 尾注 — 请用 git commit -s 签署 (见 CONTRIBUTING.md §14)"
-              git log -1 --format='  %h %s' "$sha"
-              missing=1
+            if git log -1 --format='%B' "$sha" | grep -qiE '^Signed-off-by: .+ <.+@.+>'; then
+              continue
             fi
+
+            author_email=$(git log -1 --format='%ae' "$sha")
+            if git merge-base --is-ancestor "$sha" "$upstream_ref" \
+               && ! printf '%s' "$author_email" | grep -qiE "^${maintainer_re}$"; then
+              echo "::warning::提交 $sha 缺少 Signed-off-by, 但属于上游 ${UPSTREAM_REPO}/${UPSTREAM_BRANCH} 且作者非本仓库维护者 — 按 CONTRIBUTING.md §14.1 豁免放行"
+              git log -1 --format='  %h %an <%ae> %s' "$sha"
+              exempted=$((exempted + 1))
+              continue
+            fi
+
+            echo "::error::提交 $sha 缺少 Signed-off-by 尾注 — 请用 git commit -s 签署 (见 CONTRIBUTING.md §14)"
+            git log -1 --format='  %h %s' "$sha"
+            missing=1
           done < <(git rev-list "$BASE_SHA".."$HEAD_SHA")
 
           if [ "$missing" -ne 0 ]; then
@@ -43,4 +85,4 @@ jobs:
             echo "修复方式: git rebase --signoff $BASE_SHA 后强推分支"
             exit 1
           fi
-          echo "所有提交均已签署 DCO"
+          echo "所有提交均已签署 DCO (上游豁免 $exempted 个)"
