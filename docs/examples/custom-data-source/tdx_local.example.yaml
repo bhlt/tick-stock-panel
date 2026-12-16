@@ -1,33 +1,45 @@
-# 通达信本地推送 —— 自定义 YAML 数据源实例（本仓库的生产配置副本）
+# 通达信本地推送 —— 自定义 YAML 数据源（本仓库的生产配置副本）
 #
-# 用途: 上游 v0.5.2 起移除了内置 TdxQuant 插件 (见 docs/release-v0.5.2.md)，
-# 通达信数据改由这条通用自定义源承接。运行副本位于 `data/data_sources/tdx_local.yaml`，
-# 该目录不入版本库；本文件是它的备份，丢了照这份还原即可。
+# 用途: 上游 v0.5.2 起移除了内置 TdxQuant 插件（见 docs/release-v0.5.2.md），通达信数据
+# 改由这条通用自定义源承接。运行副本位于 `data/data_sources/tdx_local.yaml`，该目录不入
+# 版本库；本文件是它的备份，丢了照这份还原。
 #
-# 与已废弃的 tdxquant 内置插件的区别: 这条源不依赖 tdxaidata 原生 TCP SDK、不消耗积分，
-# 只做 HTTP 拉取；推送服务本身 (监听 18082, 暴露 /panel/* 端点) 不由本仓库提供。
+# 实现来源: git@github.com:bhlt/tdx_local_data_source.git
+#   Windows 侧 agent/52_push_panel.py 采集 → Linux 侧 gateway/53_panel_gateway.py(:18082)
+#   → 面板按本文件契约拉取。不依赖 tdxaidata、不消耗积分。
 #
 # 还原步骤:
 #   mkdir -p data/data_sources
 #   cp docs/examples/custom-data-source/tdx_local.example.yaml data/data_sources/tdx_local.yaml
-#   然后在「设置 -> 数据源 -> 重新加载」，或 POST /api/settings/data-sources/reload
+#   curl -X POST http://127.0.0.1:3018/api/settings/data-sources/reload
+#   然后在「设置 → 数据源」逐项试拉，再把 realtime/depth5/minute/daily/full_minute 路由过来。
 #
 # 部署相关需自行核对的两项:
-#   1. 主机地址: 172.25.0.1 是 Docker 默认网桥的宿主地址; 换网络环境或改用
-#      host.docker.internal 时，四个 dataset 的 url 都要一起改。
-#   2. PANEL_TOKEN: 只存环境变量名, 真实 token 由 secrets.json / 环境注入, 不写进本文件。
+#   1. 主机地址: 172.25.0.1 是 Docker 默认网桥的宿主地址；面板跑容器时不能用 127.0.0.1。
+#   2. PANEL_TOKEN: 这里只写环境变量名，真实 token 由进程环境 / 项目根 .env / secrets 注入。
 
 name: tdx_local
-display_name: 通达信本地推送
+display_name: "通达信本地推送"
 auth:
   type: header
-  token_env: PANEL_TOKEN
   header: X-Api-Key
+  token_env: PANEL_TOKEN
+
 datasets:
+  # 全市场快照，网关每 6 秒一轮、面板约 10 秒拉一次。realtime 必须是全市场接口。
+  #
+  # 单位说明（网关 realtime_rows 已按内部契约换算）:
+  #   change_pct  = last/prev_close - 1        → 小数制
+  #   amplitude   = (high-low)/prev_close      → 小数制
+  #   volume=手, amount=元
+  # 面板对比例字段「只认显式声明，不靠数值猜」(custom/provider.py:_normalize_pct_units)，
+  # 未声明 pct_unit 时 amplitude/turnover_rate 会被置 None。
+  # field_map 是白名单 (http/mapper.py:map_rows 最终 select)，没列出的上游字段会被丢弃。
   realtime:
     url: http://172.25.0.1:18082/panel/realtime
     method: GET
     response_path: data
+    pct_unit: decimal
     field_map:
       symbol: symbol
       last_price: last_price
@@ -37,27 +49,38 @@ datasets:
       low: low
       volume: volume
       amount: amount
-      timestamp: timestamp
+      timestamp: timestamp          # 必填：漏掉会让面板 quote_ts 为空，自选显示「时间未确认」
       name: name
+      change_pct: change_pct        # 小数制，声明 pct_unit 后原样透传
+      amplitude: amplitude          # 同上
+
+  # 五档：面板只注入代码参数（无起止时间），故此处不再声明 start_param/end_param。
+  # 网关响应 data 是「代码 → 档位」的字典，response_path 指向它即可。
   depth5:
     url: http://172.25.0.1:18082/panel/depth5
     method: GET
+    response_path: data
+    symbols_param: symbols
     batch: 200
     rpm: 120
-    response_path: data
     field_map:
       symbol: symbol
       asks: asks
       bids: bids
-    symbols_param: symbols
-    start_param: start_time
-    end_param: end_time
+
+  # 分钟K：网关只服务 1m（period 由路径固定），无 5m 端点。
+  # 不声明 asset_type_param / freq_param —— 网关 minute 分支不读这两个参数，声明了也不会
+  # 生效，反而会让面板以为上游能按资产类型/周期过滤。
   minute:
     url: http://172.25.0.1:18082/panel/minute
     method: GET
+    response_path: data.rows
+    symbols_param: symbols
+    start_param: start_time
+    end_param: end_time
     batch: 200
     rpm: 120
-    response_path: data.rows
+    timeout: 60                    # 当日窗口 + 200 只批量，30s 默认值偏紧（范围 0<t≤300）
     field_map:
       symbol: symbol
       datetime: datetime
@@ -67,15 +90,46 @@ datasets:
       close: close
       volume: volume
       amount: amount
+
+  # 全量分钟（修复轮）: 与 minute 同形，面板盘中按当日窗口全市场批量落盘，节奏下限 60s。
+  # 自定义源只要声明本数据集即可被路由为「全量分钟」生效源
+  # （data_providers/capabilities.py 的 full_minute 项；custom/loader.py 允许该键，
+  #   custom/provider.py 的必填列与 minute 一致）。
+  #
+  # 语义差别要记着: 网关的当日 1m 是由 6 秒快照**合成**的 bar，次日凌晨才有终端下载的
+  # 完整 1m（并由 tools/65_upload_minute.py 以 bars_final 覆盖）。因此这条源承担修复轮
+  # 没问题，但当日分钟精度低于源级数据；对分钟级回测要求严谨时改回 TickFlow。
+  full_minute:
+    url: http://172.25.0.1:18082/panel/minute
+    method: GET
+    response_path: data.rows
     symbols_param: symbols
     start_param: start_time
     end_param: end_time
+    batch: 200
+    rpm: 120
+    timeout: 120
+    field_map:
+      symbol: symbol
+      datetime: datetime
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+
+  # 日线：15:10 推 / 15:35 拉。当日行带 timestamp（面板据此写 quote_ts），历史行不带，
+  # 避免被误判为盘中快照 —— 所以 timestamp 必须映射。
   daily:
     url: http://172.25.0.1:18082/panel/daily
     method: GET
+    response_path: data.rows
+    symbols_param: symbols
+    start_param: start_time
+    end_param: end_time
     batch: 200
     rpm: 120
-    response_path: data.rows
     field_map:
       symbol: symbol
       date: date
@@ -86,6 +140,12 @@ datasets:
       volume: volume
       amount: amount
       timestamp: timestamp
-    symbols_param: symbols
-    start_param: start_time
-    end_param: end_time
+
+# 未声明的数据集及原因:
+#   adj_factor / financial: 网关无对应端点（除权因子与财务表不在本链路内），继续由
+#     TickFlow 或扶摇提供。
+#   instruments: 网关有 GET /panel/instruments?asset_type=stock,etf，但面板的自定义 YAML
+#     源不支持 instruments 数据集（合法数据集只有 daily/adj_factor/realtime/minute/
+#     depth5/full_minute/financial），该端点由上游仓库自己的 tools/63_panel_instruments_sync.py
+#     直接消费，不经过本文件。
+#   tick(逐笔): 客户端无 get_tick_data，不提供。
